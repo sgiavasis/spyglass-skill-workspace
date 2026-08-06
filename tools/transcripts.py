@@ -50,6 +50,28 @@ TRACKED_SCRIPT_ROLES = {
     "_index.py": "maintainer",
 }
 
+# Matches the mounted skill root under two different dispatch conventions:
+# the workspace's own native Claude-Code-subagent dispatch mounts the skill
+# at skills/<name>/ (e.g. skills/spyglass/), while the spyglass_eval harness
+# mounts it at the simpler skill/ (singular, no name segment, since that
+# harness may run against any --target, not just Spyglass). Hardcoding a
+# literal "skills/spyglass/" only recognized the first convention and one
+# specific name — every path-based check below silently matched nothing for
+# spyglass_eval transcripts as a result. Anchored at a path-segment boundary
+# (start of string or after "/") so it doesn't false-match e.g. "myskill/".
+_SKILL_ROOT_RE = re.compile(r"(?:^|/)(?:skills/[^/]+|skill)/")
+
+
+def _skill_relative_path(path: str) -> str | None:
+    """Return `path` relative to the mounted skill root, or None if `path`
+    isn't under a skill mount at all (searches anywhere in the string, so
+    this also works against full Bash command lines, not just bare paths).
+    """
+    m = _SKILL_ROOT_RE.search(path)
+    if not m:
+        return None
+    return path[m.end():]
+
 def build_agent_to_run() -> dict[str, tuple[int, int, str]]:
     """Read every iteration-N/.agent_map.json and return agent_id -> (batch, eval_id, cond).
 
@@ -132,22 +154,23 @@ def parse_transcripts(
                 if name == "Read":
                     rec["n_read_calls"] += 1
                     path = inp.get("file_path") or ""
-                    if "skills/spyglass/references/" in path:
-                        ref = path.split("skills/spyglass/references/")[-1]
-                        rec["ref_opens"][ref] += 1
-                    elif path.endswith("SKILL.md") and "skills/spyglass/" in path:
-                        rec["ref_opens"]["SKILL.md"] += 1
-                    if "skills/spyglass/scripts/" in path:
-                        fname = path.rsplit("/", 1)[-1]
-                        if fname in TRACKED_SCRIPTS:
-                            rec["script_source_reads"][fname] += 1
-                    if "skills/spyglass/" in path:
+                    rel = _skill_relative_path(path)
+                    if rel is not None:
                         rec["skill_dir_touches"] += 1
+                        if rel.startswith("references/"):
+                            ref = rel.split("references/", 1)[-1]
+                            rec["ref_opens"][ref] += 1
+                        elif rel == "SKILL.md":
+                            rec["ref_opens"]["SKILL.md"] += 1
+                        elif rel.startswith("scripts/"):
+                            fname = rel.rsplit("/", 1)[-1]
+                            if fname in TRACKED_SCRIPTS:
+                                rec["script_source_reads"][fname] += 1
                     # Heuristic for "agent read upstream Spyglass source" — used
                     # to distinguish parametric-memory baseline from source-assisted
                     # baseline. Matches the path shape from the round-c dispatch
                     # template ("/spyglass/src/spyglass/").
-                    if "/spyglass/src/" in path and "skills/spyglass/" not in path:
+                    if "/spyglass/src/" in path and rel is None:
                         rec["spyglass_src_reads"] += 1
                 elif name == "Bash":
                     rec["n_bash_calls"] += 1
@@ -155,20 +178,22 @@ def parse_transcripts(
                     for s in TRACKED_SCRIPTS:
                         if _is_script_execution(cmd, s):
                             rec["script_executions"][s] += 1
-                    if "skills/spyglass/" in cmd:
+                    cmd_rel = _skill_relative_path(cmd)
+                    if cmd_rel is not None:
                         rec["skill_dir_touches"] += 1
                     # Source-assistance via cat/head/grep/etc. — round-c hand-audit
                     # found ~9 baseline runs using Bash to inspect Spyglass source
                     # rather than the Read tool, so the heuristic must catch both.
-                    if "/spyglass/src/" in cmd and "skills/spyglass/" not in cmd:
+                    if "/spyglass/src/" in cmd and cmd_rel is None:
                         rec["spyglass_src_reads"] += 1
                 elif name in ("Glob", "LS", "Grep"):
                     target = (
                         inp.get("pattern") or inp.get("path") or ""
                     )
-                    if "skills/spyglass/" in target:
+                    target_rel = _skill_relative_path(target)
+                    if target_rel is not None:
                         rec["skill_dir_touches"] += 1
-                    if "/spyglass/src/" in target and "skills/spyglass/" not in target:
+                    if "/spyglass/src/" in target and target_rel is None:
                         rec["spyglass_src_reads"] += 1
                 elif name == "WebFetch":
                     # Counts as "agent consulted upstream Spyglass source" if
@@ -236,15 +261,17 @@ def write_transcript_stats(
             "without_skill": len(src_runs["without_skill"]),
             "note": (
                 "n transcripts where any tool reached /spyglass/src/ outside "
-                "skills/spyglass/, OR WebFetched github.com/LorenFrankLab/spyglass "
-                "or spyglass.readthedocs. Includes Read paths, Bash commands "
-                "(cat/head/grep on source), and Glob/LS/Grep targets. Mechanical "
-                "proxy for 'agent consulted upstream Spyglass source'."
+                "the mounted skill directory (skills/<name>/ or skill/, "
+                "whichever dispatch convention this run used), OR WebFetched "
+                "github.com/LorenFrankLab/spyglass or spyglass.readthedocs. "
+                "Includes Read paths, Bash commands (cat/head/grep on source), "
+                "and Glob/LS/Grep targets. Mechanical proxy for 'agent "
+                "consulted upstream Spyglass source'."
             ),
         },
         "baseline_skill_contamination": {
             "n_runs": len(bs_skill_contaminated),
-            "note": "n without_skill transcripts that touched any path under skills/spyglass/ (Read, Bash, Glob, or LS). Despite the dispatch prompt forbidding this, some baseline runs accessed the skill bundle.",
+            "note": "n without_skill transcripts that touched any path under the mounted skill directory (Read, Bash, Glob, or LS). Despite the dispatch prompt forbidding this, some baseline runs accessed the skill bundle.",
         },
         "skill_md_activation": {
             "with_skill_unique_evals_opening": len(ws_evals_opened_skill_md),
